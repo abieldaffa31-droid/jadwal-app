@@ -787,6 +787,178 @@ export default function JadwalApp() {
     return dist;
   };
 
+  // ── Role-Aware Balancing (Adzan vs Badal Balance Optimizer) ──
+  // Menyeimbangkan porsi Adzan (k1, k2, adzan) vs Badal per orang agar ideal:
+  // misal: 3-3, 4-3, 4-4, 5-4, 5-3, 6-5, dst. Selisih |Adzan - Badal| dijaga <= 1.
+  const optimizeRoleBalance = (sched) => {
+    let newSched = { ...sched };
+    let swapCount = 0;
+
+    const getDist = () => {
+      const dist = {};
+      flexiblePool.forEach(p => { dist[p] = { adzan: 0, badal: 0, k1k2: 0, total: 0 }; });
+      DAYS.forEach(d => {
+        TIMES.forEach(t => {
+          const s = newSched[`${d}-${t}`];
+          if (!s) return;
+          ['adzan', 'badal', 'k1', 'k2'].forEach(r => {
+            const p = s[r];
+            if (dist[p]) {
+              if (r === 'adzan') dist[p].adzan++;
+              else if (r === 'badal') dist[p].badal++;
+              else dist[p].k1k2++;
+              dist[p].total++;
+            }
+          });
+        });
+      });
+      return dist;
+    };
+
+    // Step A: Intraslot Swaps (Tukaran peran dalam waktu sholat yang sama)
+    // 100% aman karena kedua orang sudah pasti hadir di waktu sholat tsb
+    for (let iter = 0; iter < 15; iter++) {
+      let swappedInLoop = false;
+      const dist = getDist();
+
+      for (const day of DAYS) {
+        for (const time of TIMES) {
+          const key = `${day}-${time}`;
+          const slot = { ...newSched[key] };
+          if (!slot) continue;
+
+          const adzanRoles = time === 'SUBUH' ? ['k1', 'k2'] : ['adzan'];
+          for (const aRole of adzanRoles) {
+            const bRole = 'badal';
+            if (LOCKED_CELLS[key]?.[aRole] || LOCKED_CELLS[key]?.[bRole]) continue;
+
+            const pAdzan = slot[aRole];
+            const pBadal = slot[bRole];
+            if (!pAdzan || !pBadal || pAdzan === pBadal) continue;
+            if (!flexiblePool.includes(pAdzan) || !flexiblePool.includes(pBadal)) continue;
+
+            const dA = dist[pAdzan];
+            const dB = dist[pBadal];
+            const aAdzanTot = dA.adzan + dA.k1k2;
+            const bAdzanTot = dB.adzan + dB.k1k2;
+
+            if ((aAdzanTot - dA.badal >= 2) && (dB.badal - bAdzanTot >= 0)) {
+              if (time === 'SUBUH') {
+                const bSubuhCount = DAYS.reduce((acc, d) => {
+                  const s = newSched[`${d}-SUBUH`];
+                  return acc + ((s?.k1 === pBadal || s?.k2 === pBadal) ? 1 : 0);
+                }, 0);
+                if (bSubuhCount >= 2) continue;
+              }
+
+              slot[aRole] = pBadal;
+              slot[bRole] = pAdzan;
+              newSched[key] = slot;
+              swappedInLoop = true;
+              swapCount++;
+              break;
+            }
+          }
+          if (swappedInLoop) break;
+        }
+        if (swappedInLoop) break;
+      }
+      if (!swappedInLoop) break;
+    }
+
+    // Step B: Interslot Swaps (Tukaran antar slot berbeda jika ketersediaan cocok)
+    for (let iter = 0; iter < 20; iter++) {
+      let swappedInLoop = false;
+      const dist = getDist();
+
+      const heavyAdzan = flexiblePool
+        .filter(p => (dist[p].adzan + dist[p].k1k2) - dist[p].badal >= 2)
+        .sort((a, b) => ((dist[b].adzan + dist[b].k1k2) - dist[b].badal) - ((dist[a].adzan + dist[a].k1k2) - dist[a].badal));
+
+      const heavyBadal = flexiblePool
+        .filter(p => dist[p].badal - (dist[p].adzan + dist[p].k1k2) >= 1)
+        .sort((a, b) => (dist[b].badal - (dist[b].adzan + dist[b].k1k2)) - (dist[a].badal - (dist[a].adzan + dist[a].k1k2)));
+
+      if (heavyAdzan.length === 0 || heavyBadal.length === 0) break;
+
+      for (const pA of heavyAdzan) {
+        for (const pB of heavyBadal) {
+          if (pA === pB) continue;
+
+          let candidateAdzanSlot = null;
+          for (const day of DAYS) {
+            for (const time of TIMES) {
+              const key = `${day}-${time}`;
+              const slot = newSched[key];
+              if (!slot) continue;
+              const adzanRoles = time === 'SUBUH' ? ['k1', 'k2'] : ['adzan'];
+              for (const role of adzanRoles) {
+                if (slot[role] === pA && !LOCKED_CELLS[key]?.[role]) {
+                  if (isAvailable(pB, day, time)) {
+                    const assignedInSlot = Object.values(slot);
+                    if (!assignedInSlot.includes(pB)) {
+                      if (time === 'SUBUH') {
+                        const bSubuhCount = DAYS.reduce((acc, d) => {
+                          const s = newSched[`${d}-SUBUH`];
+                          return acc + ((s?.k1 === pB || s?.k2 === pB) ? 1 : 0);
+                        }, 0);
+                        if (bSubuhCount < 2) candidateAdzanSlot = { day, time, key, role };
+                      } else {
+                        candidateAdzanSlot = { day, time, key, role };
+                      }
+                    }
+                  }
+                }
+                if (candidateAdzanSlot) break;
+              }
+              if (candidateAdzanSlot) break;
+            }
+            if (candidateAdzanSlot) break;
+          }
+
+          if (!candidateAdzanSlot) continue;
+
+          let candidateBadalSlot = null;
+          for (const day of DAYS) {
+            for (const time of TIMES) {
+              const key = `${day}-${time}`;
+              const slot = newSched[key];
+              if (!slot) continue;
+              if (slot.badal === pB && !LOCKED_CELLS[key]?.badal) {
+                if (isAvailable(pA, day, time)) {
+                  const assignedInSlot = Object.values(slot);
+                  if (!assignedInSlot.includes(pA)) {
+                    candidateBadalSlot = { day, time, key, role: 'badal' };
+                    break;
+                  }
+                }
+              }
+            }
+            if (candidateBadalSlot) break;
+          }
+
+          if (candidateAdzanSlot && candidateBadalSlot) {
+            const sA = { ...newSched[candidateAdzanSlot.key] };
+            sA[candidateAdzanSlot.role] = pB;
+            newSched[candidateAdzanSlot.key] = sA;
+
+            const sB = { ...newSched[candidateBadalSlot.key] };
+            sB[candidateBadalSlot.role] = pA;
+            newSched[candidateBadalSlot.key] = sB;
+
+            swapCount++;
+            swappedInLoop = true;
+            break;
+          }
+        }
+        if (swappedInLoop) break;
+      }
+      if (!swappedInLoop) break;
+    }
+
+    return { schedule: newSched, swapCount };
+  };
+
   const handleGenerate = () => {
     setIsGenerating(true);
     pushHistory(schedule);
@@ -869,6 +1041,10 @@ export default function JadwalApp() {
           });
         }
       });
+
+      // Seimbangkan porsi Adzan vs Badal agar rasio per orang ideal (3-3, 4-3, 4-4, 5-4, dst.)
+      const { schedule: balancedSched } = optimizeRoleBalance(newSched);
+      newSched = balancedSched;
 
       newSched = applyLocks(newSched);
       lastScheduleLocalWriteRef.current = Date.now();
@@ -1085,6 +1261,10 @@ export default function JadwalApp() {
           });
         }
 
+        // ── 2.5 Role-Aware Balancing (Adzan vs Badal Balance) ──
+        const { schedule: roleBalancedSched, swapCount: roleBalancedCount } = optimizeRoleBalance(newSched);
+        newSched = roleBalancedSched;
+
         // ── 3. Apply locks & Save ──
         newSched = applyLocks(newSched);
         lastScheduleLocalWriteRef.current = Date.now();
@@ -1096,6 +1276,7 @@ export default function JadwalApp() {
         if (patchedCount > 0) parts.push(`${patchedCount} bentrok diperbaiki`);
         if (subuhCapped > 0) parts.push(`${subuhCapped} adzan subuh dikurangi (maks 2/orang)`);
         if (balancedCount > 0) parts.push(`${balancedCount} slot diseimbangkan`);
+        if (roleBalancedCount > 0) parts.push(`${roleBalancedCount} porsi Adzan/Badal diseimbangkan`);
 
         if (parts.length > 0) {
           setMessage(`✅ ${parts.join(' · ')}!`);
