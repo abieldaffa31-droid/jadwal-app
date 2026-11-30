@@ -7,7 +7,7 @@ const SL = {
   VT: { n: 'Vakum Tengah', lt: 'Lt.1', k: 'b', wa: 'Lt.1 Vacuum Tengah' },
   VU: { n: 'Vakum Utara', lt: 'Lt.1', k: 'b', wa: 'Lt.1 Vacuum Utara' },
   WC3: { n: 'WC Jongkok', lt: 'Lt.1', k: 'b', wa: 'Lt.1 WC Jongkok' },
-  WC2: { n: 'WC Duduk', lt: 'Lt.1', k: 'b', wa: 'Lt.1 WC Duduk' },
+  WC2: { n: 'WC Duduk dan Tempat Wudhu', lt: 'Lt.1', k: 'b', wa: 'Lt.1 WC Duduk dan Tempat Wudhu' },
   T4: { n: 'T4 Wudhu Barat & Timur', lt: 'Lt.1', k: 'm', wa: 'Lt.1 T4 Wudhu Barat dan Lt.1 T4 Wudhu Timur' },
   GEN: { n: 'Vakum & Panaskan Genset', lt: 'Lt.2', k: 'r', wa: 'Lt.2 Vakum & Panaskan Genset' },
   L2: { n: 'WC & T4 Wudhu', lt: 'Lt.2', k: 'r', wa: 'Lt.2 WC & T4 Wudhu' },
@@ -1583,7 +1583,7 @@ export default function PiketMPR({
             ))}
           </div>
           <p className="mut" style={{ fontSize: '13px', margin: '10px 0 0' }}>
-            Kode: VS/VT/VU = Vakum Selatan/Tengah/Utara Lt.1 · Jongkok, Duduk = WC Jongkok, WC Duduk Lt.1 · T4 = T4 Wudhu Barat & Timur · Gen = Vakum & Genset Lt.2 · WC Lt2/Lt3 = WC & T4 Wudhu di lantai itu · Media = Media/Sekre · Kaca S/T/U = Kaca Lt.1 sisi Selatan/Timur/Utara · Manual = tugas dari koordinator, tanpa slot tetap.
+            Kode: VS/VT/VU = Vakum Selatan/Tengah/Utara Lt.1 · Jongkok, Duduk = WC Jongkok, WC Duduk dan Tempat Wudhu Lt.1 · T4 = T4 Wudhu Barat & Timur · Gen = Vakum & Genset Lt.2 · WC Lt2/Lt3 = WC & T4 Wudhu di lantai itu · Media = Media/Sekre · Kaca S/T/U = Kaca Lt.1 sisi Selatan/Timur/Utara · Manual = tugas dari koordinator, tanpa slot tetap.
           </p>
         </div>
       </div>
