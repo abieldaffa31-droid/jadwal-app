@@ -752,8 +752,12 @@ export default function JadwalApp() {
   const isAvailable = (person, day, time) => !unavailability[`${person}-${day}-${time}`];
 
   const getLeastUsedPerson = (counts, pool, day, time, assignedThisSlot) => {
-    const availablePool = pool.filter(p => isAvailable(p, day, time) && !assignedThisSlot.includes(p));
-    if (availablePool.length === 0) return pool[Math.floor(Math.random() * pool.length)]; 
+    let availablePool = pool.filter(p => isAvailable(p, day, time) && !assignedThisSlot.includes(p));
+    if (availablePool.length === 0) {
+      // Fallback tetap wajib hindari dobel peran di waktu sholat yang sama
+      availablePool = pool.filter(p => !assignedThisSlot.includes(p));
+    }
+    if (availablePool.length === 0) availablePool = [...pool];
     availablePool.sort((a, b) => (counts[a] || 0) - (counts[b] || 0));
     const minCount = counts[availablePool[0]] || 0;
     const candidates = availablePool.filter(p => (counts[p] || 0) === minCount);
@@ -766,6 +770,15 @@ export default function JadwalApp() {
   const hasConflict = (personName, day, time) => {
     if (!personName || !flexiblePool.includes(personName)) return false;
     return !!unavailability[`${personName}-${day}-${time}`];
+  };
+
+  // Cek apakah person memegang peran ganda (misal Adzan sekaligus Badal) di slot yang sama
+  const hasSlotDuplicate = (slotKey, role, personName) => {
+    if (!slotKey || !role || !personName || personName === '-') return false;
+    const slot = schedule[slotKey];
+    if (!slot || typeof slot !== 'object') return false;
+    const roles = slotKey.endsWith('-SUBUH') ? ['k1', 'k2', 'imam', 'badal'] : ['adzan', 'imam', 'badal'];
+    return roles.some(r => r !== role && slot[r] === personName);
   };
 
   // Fitur 2: hitung distribusi adzan & badal per orang
@@ -787,26 +800,31 @@ export default function JadwalApp() {
     return dist;
   };
 
-  // ── Role-Aware Balancing (Adzan vs Badal Balance Optimizer) ──
-  // Menyeimbangkan porsi Adzan (k1, k2, adzan) vs Badal per orang agar ideal:
-  // misal: 3-3, 4-3, 4-4, 5-4, 5-3, 6-5, dst. Selisih |Adzan - Badal| dijaga <= 1.
+  // ── Role-Aware Balancing (Adzan vs Badal Global Optimizer) ──
+  // Menyeimbangkan porsi Adzan (k1, k2, adzan) vs Badal sekaligus total tugas
+  // via minimasi penalti global (bebas ping-pong, bebas dobel peran, & jaga Subuh <= 2).
   const optimizeRoleBalance = (sched) => {
     let newSched = { ...sched };
     let swapCount = 0;
 
-    const getDist = () => {
+    const activeMembers = flexiblePool.filter(p =>
+      DAYS.some(d => TIMES.some(t => isAvailable(p, d, t)))
+    );
+    if (activeMembers.length <= 1) return { schedule: newSched, swapCount: 0 };
+
+    const getFullDist = (sObj) => {
       const dist = {};
-      flexiblePool.forEach(p => { dist[p] = { adzan: 0, badal: 0, k1k2: 0, total: 0 }; });
+      flexiblePool.forEach(p => { dist[p] = { adzan: 0, badal: 0, k1k2: 0, total: 0, subuhK: 0 }; });
       DAYS.forEach(d => {
         TIMES.forEach(t => {
-          const s = newSched[`${d}-${t}`];
+          const s = sObj[`${d}-${t}`];
           if (!s) return;
           ['adzan', 'badal', 'k1', 'k2'].forEach(r => {
             const p = s[r];
             if (dist[p]) {
               if (r === 'adzan') dist[p].adzan++;
               else if (r === 'badal') dist[p].badal++;
-              else dist[p].k1k2++;
+              else { dist[p].k1k2++; dist[p].subuhK++; }
               dist[p].total++;
             }
           });
@@ -815,145 +833,172 @@ export default function JadwalApp() {
       return dist;
     };
 
-    // Step A: Intraslot Swaps (Tukaran peran dalam waktu sholat yang sama)
-    // 100% aman karena kedua orang sudah pasti hadir di waktu sholat tsb
-    for (let iter = 0; iter < 15; iter++) {
-      let swappedInLoop = false;
-      const dist = getDist();
+    const scoreDist = (dist) => {
+      let totalSlots = 0;
+      activeMembers.forEach(p => { totalSlots += dist[p].total; });
+      const avgTot = totalSlots / activeMembers.length;
 
+      let cost = 0;
+      activeMembers.forEach(p => {
+        const d = dist[p];
+        const adz = d.adzan + d.k1k2;
+        const bad = d.badal;
+        const diff = adz - bad;
+        cost += diff * diff * 100;
+        if (Math.abs(diff) >= 2) cost += (Math.abs(diff) - 1) * 500;
+        cost += Math.pow(d.total - avgTot, 2) * 30;
+        if (d.subuhK > 2) cost += (d.subuhK - 2) * 1000;
+      });
+      return cost;
+    };
+
+    const cloneDist = (dist) => {
+      const out = {};
+      for (const p of flexiblePool) out[p] = { ...dist[p] };
+      return out;
+    };
+
+    const applyRoleDelta = (dist, person, role, delta) => {
+      if (!dist[person]) return;
+      if (role === 'adzan') dist[person].adzan += delta;
+      else if (role === 'badal') dist[person].badal += delta;
+      else {
+        dist[person].k1k2 += delta;
+        dist[person].subuhK += delta;
+      }
+      dist[person].total += delta;
+    };
+
+    const hasOtherRoleInSlot = (slot, role, person) => {
+      const roles = ('k1' in slot || 'k2' in slot) ? ['k1', 'k2', 'imam', 'badal'] : ['adzan', 'imam', 'badal'];
+      return roles.some(r => r !== role && slot[r] === person);
+    };
+
+    for (let iter = 0; iter < 60; iter++) {
+      const baseDist = getFullDist(newSched);
+      let bestCost = scoreDist(baseDist);
+      let bestMove = null;
+
+      // 1. Intraslot swaps (tukar adzan/k1/k2 <-> badal di waktu sholat yang sama)
       for (const day of DAYS) {
         for (const time of TIMES) {
           const key = `${day}-${time}`;
-          const slot = { ...newSched[key] };
+          const slot = newSched[key];
           if (!slot) continue;
-
           const adzanRoles = time === 'SUBUH' ? ['k1', 'k2'] : ['adzan'];
           for (const aRole of adzanRoles) {
-            const bRole = 'badal';
-            if (LOCKED_CELLS[key]?.[aRole] || LOCKED_CELLS[key]?.[bRole]) continue;
+            if (LOCKED_CELLS[key]?.[aRole] !== undefined || LOCKED_CELLS[key]?.badal !== undefined) continue;
+            const pA = slot[aRole];
+            const pB = slot.badal;
+            if (!pA || !pB || pA === pB) continue;
+            if (!flexiblePool.includes(pA) || !flexiblePool.includes(pB)) continue;
+            if (time === 'SUBUH' && baseDist[pB].subuhK >= 2) continue;
 
-            const pAdzan = slot[aRole];
-            const pBadal = slot[bRole];
-            if (!pAdzan || !pBadal || pAdzan === pBadal) continue;
-            if (!flexiblePool.includes(pAdzan) || !flexiblePool.includes(pBadal)) continue;
+            const candDist = cloneDist(baseDist);
+            applyRoleDelta(candDist, pA, aRole, -1);
+            applyRoleDelta(candDist, pA, 'badal', +1);
+            applyRoleDelta(candDist, pB, 'badal', -1);
+            applyRoleDelta(candDist, pB, aRole, +1);
 
-            const dA = dist[pAdzan];
-            const dB = dist[pBadal];
-            const aAdzanTot = dA.adzan + dA.k1k2;
-            const bAdzanTot = dB.adzan + dB.k1k2;
-
-            if ((aAdzanTot - dA.badal >= 2) && (dB.badal - bAdzanTot >= 0)) {
-              if (time === 'SUBUH') {
-                const bSubuhCount = DAYS.reduce((acc, d) => {
-                  const s = newSched[`${d}-SUBUH`];
-                  return acc + ((s?.k1 === pBadal || s?.k2 === pBadal) ? 1 : 0);
-                }, 0);
-                if (bSubuhCount >= 2) continue;
-              }
-
-              slot[aRole] = pBadal;
-              slot[bRole] = pAdzan;
-              newSched[key] = slot;
-              swappedInLoop = true;
-              swapCount++;
-              break;
+            const c = scoreDist(candDist);
+            if (c < bestCost - 0.01) {
+              bestCost = c;
+              bestMove = { type: 'intraslot', key, aRole, pA, pB };
             }
-          }
-          if (swappedInLoop) break;
-        }
-        if (swappedInLoop) break;
-      }
-      if (!swappedInLoop) break;
-    }
-
-    // Step B: Interslot Swaps (Tukaran antar slot berbeda jika ketersediaan cocok)
-    for (let iter = 0; iter < 20; iter++) {
-      let swappedInLoop = false;
-      const dist = getDist();
-
-      const heavyAdzan = flexiblePool
-        .filter(p => (dist[p].adzan + dist[p].k1k2) - dist[p].badal >= 2)
-        .sort((a, b) => ((dist[b].adzan + dist[b].k1k2) - dist[b].badal) - ((dist[a].adzan + dist[a].k1k2) - dist[a].badal));
-
-      const heavyBadal = flexiblePool
-        .filter(p => dist[p].badal - (dist[p].adzan + dist[p].k1k2) >= 1)
-        .sort((a, b) => (dist[b].badal - (dist[b].adzan + dist[b].k1k2)) - (dist[a].badal - (dist[a].adzan + dist[a].k1k2)));
-
-      if (heavyAdzan.length === 0 || heavyBadal.length === 0) break;
-
-      for (const pA of heavyAdzan) {
-        for (const pB of heavyBadal) {
-          if (pA === pB) continue;
-
-          let candidateAdzanSlot = null;
-          for (const day of DAYS) {
-            for (const time of TIMES) {
-              const key = `${day}-${time}`;
-              const slot = newSched[key];
-              if (!slot) continue;
-              const adzanRoles = time === 'SUBUH' ? ['k1', 'k2'] : ['adzan'];
-              for (const role of adzanRoles) {
-                if (slot[role] === pA && !LOCKED_CELLS[key]?.[role]) {
-                  if (isAvailable(pB, day, time)) {
-                    const assignedInSlot = Object.values(slot);
-                    if (!assignedInSlot.includes(pB)) {
-                      if (time === 'SUBUH') {
-                        const bSubuhCount = DAYS.reduce((acc, d) => {
-                          const s = newSched[`${d}-SUBUH`];
-                          return acc + ((s?.k1 === pB || s?.k2 === pB) ? 1 : 0);
-                        }, 0);
-                        if (bSubuhCount < 2) candidateAdzanSlot = { day, time, key, role };
-                      } else {
-                        candidateAdzanSlot = { day, time, key, role };
-                      }
-                    }
-                  }
-                }
-                if (candidateAdzanSlot) break;
-              }
-              if (candidateAdzanSlot) break;
-            }
-            if (candidateAdzanSlot) break;
-          }
-
-          if (!candidateAdzanSlot) continue;
-
-          let candidateBadalSlot = null;
-          for (const day of DAYS) {
-            for (const time of TIMES) {
-              const key = `${day}-${time}`;
-              const slot = newSched[key];
-              if (!slot) continue;
-              if (slot.badal === pB && !LOCKED_CELLS[key]?.badal) {
-                if (isAvailable(pA, day, time)) {
-                  const assignedInSlot = Object.values(slot);
-                  if (!assignedInSlot.includes(pA)) {
-                    candidateBadalSlot = { day, time, key, role: 'badal' };
-                    break;
-                  }
-                }
-              }
-            }
-            if (candidateBadalSlot) break;
-          }
-
-          if (candidateAdzanSlot && candidateBadalSlot) {
-            const sA = { ...newSched[candidateAdzanSlot.key] };
-            sA[candidateAdzanSlot.role] = pB;
-            newSched[candidateAdzanSlot.key] = sA;
-
-            const sB = { ...newSched[candidateBadalSlot.key] };
-            sB[candidateBadalSlot.role] = pA;
-            newSched[candidateBadalSlot.key] = sB;
-
-            swapCount++;
-            swappedInLoop = true;
-            break;
           }
         }
-        if (swappedInLoop) break;
       }
-      if (!swappedInLoop) break;
+
+      // 2. 1-way reassignment (pindahkan 1 tugas ke anggota aktif lain yang available & tidak dobel)
+      for (const day of DAYS) {
+        for (const time of TIMES) {
+          const key = `${day}-${time}`;
+          const slot = newSched[key];
+          if (!slot) continue;
+          const roles = time === 'SUBUH' ? ['k1', 'k2', 'badal'] : ['adzan', 'badal'];
+          for (const role of roles) {
+            if (LOCKED_CELLS[key]?.[role] !== undefined) continue;
+            const curP = slot[role];
+            if (!curP || !flexiblePool.includes(curP)) continue;
+
+            for (const newP of activeMembers) {
+              if (newP === curP) continue;
+              if (!isAvailable(newP, day, time)) continue;
+              if (hasOtherRoleInSlot(slot, role, newP)) continue;
+              if (time === 'SUBUH' && (role === 'k1' || role === 'k2') && baseDist[newP].subuhK >= 2) continue;
+
+              const candDist = cloneDist(baseDist);
+              applyRoleDelta(candDist, curP, role, -1);
+              applyRoleDelta(candDist, newP, role, +1);
+
+              const c = scoreDist(candDist);
+              if (c < bestCost - 0.01) {
+                bestCost = c;
+                bestMove = { type: 'oneway', key, role, newP };
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Interslot 2-way swaps (tukar posisi antara 2 waktu sholat berbeda)
+      const positions = [];
+      for (const day of DAYS) {
+        for (const time of TIMES) {
+          const key = `${day}-${time}`;
+          const slot = newSched[key];
+          if (!slot) continue;
+          const roles = time === 'SUBUH' ? ['k1', 'k2', 'badal'] : ['adzan', 'badal'];
+          for (const role of roles) {
+            if (LOCKED_CELLS[key]?.[role] !== undefined) continue;
+            const p = slot[role];
+            if (p && flexiblePool.includes(p)) positions.push({ day, time, key, role, p });
+          }
+        }
+      }
+
+      for (let i = 0; i < positions.length; i++) {
+        for (let j = i + 1; j < positions.length; j++) {
+          const a = positions[i];
+          const b = positions[j];
+          if (a.key === b.key || a.p === b.p) continue;
+          if (!isAvailable(b.p, a.day, a.time) || !isAvailable(a.p, b.day, b.time)) continue;
+          if (hasOtherRoleInSlot(newSched[a.key], a.role, b.p)) continue;
+          if (hasOtherRoleInSlot(newSched[b.key], b.role, a.p)) continue;
+
+          const candDist = cloneDist(baseDist);
+          applyRoleDelta(candDist, a.p, a.role, -1);
+          applyRoleDelta(candDist, b.p, a.role, +1);
+          applyRoleDelta(candDist, b.p, b.role, -1);
+          applyRoleDelta(candDist, a.p, b.role, +1);
+
+          if (candDist[a.p].subuhK > 2 || candDist[b.p].subuhK > 2) continue;
+
+          const c = scoreDist(candDist);
+          if (c < bestCost - 0.01) {
+            bestCost = c;
+            bestMove = { type: 'interslot', a, b };
+          }
+        }
+      }
+
+      if (!bestMove) break;
+
+      if (bestMove.type === 'intraslot') {
+        const s = { ...newSched[bestMove.key] };
+        s[bestMove.aRole] = bestMove.pB;
+        s.badal = bestMove.pA;
+        newSched[bestMove.key] = s;
+      } else if (bestMove.type === 'oneway') {
+        const s = { ...newSched[bestMove.key] };
+        s[bestMove.role] = bestMove.newP;
+        newSched[bestMove.key] = s;
+      } else if (bestMove.type === 'interslot') {
+        const { a, b } = bestMove;
+        newSched[a.key] = { ...newSched[a.key], [a.role]: b.p };
+        newSched[b.key] = { ...newSched[b.key], [b.role]: a.p };
+      }
+      swapCount++;
     }
 
     return { schedule: newSched, swapCount };
@@ -1065,31 +1110,71 @@ export default function JadwalApp() {
       try {
         let newSched = { ...schedule };
         let patchedCount = 0;
+        let dupFixedCount = 0;
         let balancedCount = 0;
 
-        // ── 1. Fix conflicts (Unavailability) ──
+        // ── 1. Fix conflicts (Unavailability & Peran Ganda dalam 1 slot sholat) ──
         DAYS.forEach(day => {
           TIMES.forEach(time => {
             const key = `${day}-${time}`;
             const currentSlot = { ...newSched[key] };
-            let assigned = Object.values(currentSlot);
+            const slotRoles = time === 'SUBUH' ? ['imam', 'k1', 'k2', 'badal'] : ['imam', 'adzan', 'badal'];
+            const isRoleLocked = (r) => LOCKED_CELLS[key] && LOCKED_CELLS[key][r] !== undefined;
 
-            ['k1', 'k2', 'adzan', 'imam', 'badal'].forEach(role => {
-              if (currentSlot[role]) {
-                const person = currentSlot[role];
-                const isLocked = LOCKED_CELLS[key] && LOCKED_CELLS[key][role] !== undefined;
-                if (!isLocked && flexiblePool.includes(person) && !isAvailable(person, day, time)) {
-                  assigned = assigned.filter(p => p !== person);
-                  const counts = computeDistribution(newSched);
-                  const availableCandidates = flexiblePool.filter(p => isAvailable(p, day, time) && !assigned.includes(p));
-                  if (availableCandidates.length > 0) {
-                    availableCandidates.sort((a, b) => (counts[a]?.total || 0) - (counts[b]?.total || 0));
-                    const replacement = availableCandidates[0];
-                    currentSlot[role] = replacement;
-                    assigned.push(replacement);
-                    patchedCount++;
-                  }
+            const orderedRoles = [
+              ...slotRoles.filter(r => isRoleLocked(r)),
+              ...slotRoles.filter(r => !isRoleLocked(r))
+            ];
+
+            const seenInSlot = new Set();
+            orderedRoles.forEach(role => {
+              const person = currentSlot[role];
+              if (!person || person === '-') return;
+              if (isRoleLocked(role)) {
+                seenInSlot.add(person);
+                return;
+              }
+
+              const isFlex = flexiblePool.includes(person);
+              const isUnavail = isFlex && !isAvailable(person, day, time);
+              const isDuplicate = seenInSlot.has(person);
+
+              if (isUnavail || isDuplicate) {
+                const assignedElsewhere = slotRoles
+                  .filter(r => r !== role)
+                  .map(r => currentSlot[r])
+                  .filter(Boolean);
+
+                const counts = computeDistribution(newSched);
+                const availableCandidates = flexiblePool.filter(
+                  p => isAvailable(p, day, time) && !assignedElsewhere.includes(p) && !seenInSlot.has(p)
+                );
+
+                if (availableCandidates.length > 0) {
+                  availableCandidates.sort((a, b) => {
+                    const dA = counts[a] || { adzan: 0, badal: 0, k1k2: 0, total: 0 };
+                    const dB = counts[b] || { adzan: 0, badal: 0, k1k2: 0, total: 0 };
+                    if (role === 'badal') {
+                      const diffA = dA.badal - (dA.adzan + dA.k1k2);
+                      const diffB = dB.badal - (dB.adzan + dB.k1k2);
+                      if (diffA !== diffB) return diffA - diffB;
+                    } else if (role === 'adzan' || role === 'k1' || role === 'k2') {
+                      const diffA = (dA.adzan + dA.k1k2) - dA.badal;
+                      const diffB = (dB.adzan + dB.k1k2) - dB.badal;
+                      if (diffA !== diffB) return diffA - diffB;
+                    }
+                    return dA.total - dB.total;
+                  });
+                  const replacement = availableCandidates[0];
+                  currentSlot[role] = replacement;
+                  seenInSlot.add(replacement);
+                  if (isDuplicate) dupFixedCount++;
+                  else patchedCount++;
+                } else {
+                  seenInSlot.add(person);
                 }
+              } else {
+                seenInSlot.add(person);
               }
             });
             newSched[key] = currentSlot;
@@ -1274,6 +1359,7 @@ export default function JadwalApp() {
 
         const parts = [];
         if (patchedCount > 0) parts.push(`${patchedCount} bentrok diperbaiki`);
+        if (dupFixedCount > 0) parts.push(`${dupFixedCount} peran ganda diperbaiki`);
         if (subuhCapped > 0) parts.push(`${subuhCapped} adzan subuh dikurangi (maks 2/orang)`);
         if (balancedCount > 0) parts.push(`${balancedCount} slot diseimbangkan`);
         if (roleBalancedCount > 0) parts.push(`${roleBalancedCount} porsi Adzan/Badal diseimbangkan`);
@@ -1381,22 +1467,31 @@ export default function JadwalApp() {
 
   const stats = calculateStats();
 
-  // Fitur 1: CellInput dengan conflict warning
-  const CellInput = ({ value, onChange, className, day, time }) => {
+  // Fitur 1: CellInput dengan conflict & duplicate role warning
+  const CellInput = ({ value, onChange, className, day, time, slotKey, role }) => {
     const conflict = day && time ? hasConflict(value, day, time) : false;
+    const duplicate = slotKey && role ? hasSlotDuplicate(slotKey, role, value) : false;
+    const hasWarn = conflict || duplicate;
+    const warnTitle = conflict && duplicate
+      ? `⚠️ ${value} ditandai SIBUK & memegang peran ganda di waktu ini!`
+      : duplicate
+      ? `⚠️ ${value} memegang peran ganda (misal Adzan & Badal) di waktu sholat yang sama!`
+      : conflict
+      ? `⚠️ ${value} ditandai SIBUK di waktu ini!`
+      : '';
     return (
       <div
         className={`relative w-full h-full ${className}`}
-        title={conflict ? `⚠️ ${value} ditandai SIBUK di waktu ini!` : ''}
+        title={warnTitle}
       >
-        {conflict && (
+        {hasWarn && (
           <div className="absolute inset-0 border-2 border-red-500 bg-red-100/60 pointer-events-none z-10 rounded-[1px]" />
         )}
         <select 
           value={value} 
           onChange={(e) => onChange(e.target.value)}
           className="absolute inset-0 appearance-none bg-transparent text-center font-bold text-[11px] md:text-[11.5px] leading-tight outline-none cursor-pointer hover:bg-black/10 flex items-center justify-center m-0 p-0"
-          style={{ WebkitAppearance: 'none', MozAppearance: 'none', textOverflow: '', color: conflict ? '#b91c1c' : undefined }}
+          style={{ WebkitAppearance: 'none', MozAppearance: 'none', textOverflow: '', color: hasWarn ? '#b91c1c' : undefined }}
         >
           {DROPDOWN_NAMES.map(n => <option key={n} value={n} className="text-black bg-white">{n}</option>)}
         </select>
@@ -2086,19 +2181,19 @@ export default function JadwalApp() {
                             if (time === 'SUBUH') {
                                return (
                                  <div key={key} className="grid grid-cols-2 grid-rows-2 gap-[2px] bg-[#1f2937] border border-[#1f2937] min-h-[70px]">
-                                     <div className="bg-[#c4b5fd]"><CellInput value={cellData.k1} onChange={(v) => updateCell(key, 'k1', v)} day={day} time={time} /></div>
-                                     <div className="bg-[#60a5fa]"><CellInput value={cellData.imam} onChange={(v) => updateCell(key, 'imam', v)} day={day} time={time} /></div>
-                                     <div className="bg-[#fde047]"><CellInput value={cellData.k2} onChange={(v) => updateCell(key, 'k2', v)} day={day} time={time} /></div>
-                                     <div className="bg-[#bfdbfe] italic"><CellInput value={cellData.badal} onChange={(v) => updateCell(key, 'badal', v)} day={day} time={time} /></div>
+                                     <div className="bg-[#c4b5fd]"><CellInput value={cellData.k1} onChange={(v) => updateCell(key, 'k1', v)} day={day} time={time} slotKey={key} role="k1" /></div>
+                                     <div className="bg-[#60a5fa]"><CellInput value={cellData.imam} onChange={(v) => updateCell(key, 'imam', v)} day={day} time={time} slotKey={key} role="imam" /></div>
+                                     <div className="bg-[#fde047]"><CellInput value={cellData.k2} onChange={(v) => updateCell(key, 'k2', v)} day={day} time={time} slotKey={key} role="k2" /></div>
+                                     <div className="bg-[#bfdbfe] italic"><CellInput value={cellData.badal} onChange={(v) => updateCell(key, 'badal', v)} day={day} time={time} slotKey={key} role="badal" /></div>
                                  </div>
                                );
                              } else {
                                return (
                                  <div key={key} className="grid grid-cols-2 gap-[2px] bg-[#1f2937] border border-[#1f2937] min-h-[70px]">
-                                   <div className="bg-[#22d3ee]"><CellInput value={cellData.adzan} onChange={(v) => updateCell(key, 'adzan', v)} day={day} time={time} /></div>
+                                   <div className="bg-[#22d3ee]"><CellInput value={cellData.adzan} onChange={(v) => updateCell(key, 'adzan', v)} day={day} time={time} slotKey={key} role="adzan" /></div>
                                    <div className="grid grid-rows-2 gap-[2px] bg-[#1f2937]">
-                                       <div className="bg-[#60a5fa]"><CellInput value={cellData.imam} onChange={(v) => updateCell(key, 'imam', v)} day={day} time={time} /></div>
-                                       <div className="bg-[#bfdbfe] italic"><CellInput value={cellData.badal} onChange={(v) => updateCell(key, 'badal', v)} day={day} time={time} /></div>
+                                       <div className="bg-[#60a5fa]"><CellInput value={cellData.imam} onChange={(v) => updateCell(key, 'imam', v)} day={day} time={time} slotKey={key} role="imam" /></div>
+                                       <div className="bg-[#bfdbfe] italic"><CellInput value={cellData.badal} onChange={(v) => updateCell(key, 'badal', v)} day={day} time={time} slotKey={key} role="badal" /></div>
                                    </div>
                                  </div>
                                )
